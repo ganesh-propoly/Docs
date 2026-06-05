@@ -1,89 +1,55 @@
-# frozen_string_literal: true
+# Guarantor guarantee report per agent → CSV
+#
+# Rails console:
+#   load Rails.root.join('scripts/guarantor_guarantee_agent_report.rb')
+#
+# Or:
+#   rails runner scripts/guarantor_guarantee_agent_report.rb
 
-# Usage:
-#   bundle exec rails runner scripts/guarantor_guarantee_interest_report.rb
+require 'csv'
 
-def eligible_to_purchase?(tenant)
-  tenant&.guarantee_available &&
-    !tenant.guarantor_guarantee_policies.where(policy_status: 'active').exists?
-end
+OUTPUT_PATH = Rails.root.join('tmp', "guarantor_guarantee_agent_report_#{Time.current.utc.strftime('%Y%m%dT%H%M%SZ')}.csv")
 
-puts '=' * 90
-puts 'GUARANTOR GUARANTEE INTEREST REPORT (agent-wise)'
-puts '=' * 90
+HEADERS = [
+  'Agent Name',
+  'Registered Interest',
+  'Eligible',
+  'Policy Number',
+  'Policy Status'
+].freeze
 
-grand_totals = {
-  total_interests: 0,
-  eligible: 0,
-  by_status: Hash.new(0)
-}
+def rows_for_current_agent
+  return [] unless TenantConfig.get('GUARANTOR_GUARANTEE_ENABLED') == 'true'
 
-TenantConfig.run_for_all do
-  agency_name = TenantConfig.cur_tenant[0]
+  agent = TenantConfig.cur_tenant[0]
+  registered = GuarantorGuaranteeInterest.count
 
-  unless ActiveRecord::Base.connection.table_exists?(:guarantor_guarantee_interests)
-    puts "\n#{agency_name}: no guarantor_guarantee_interests table"
-    next
-  end
+  eligible = Tenant.joins(:reference, offer: :deal)
+                   .where(tenant_references: { guarantee_available: true })
+                   .where.not(id: GuarantorGuaranteePolicy.where(policy_status: 'active').select(:tenant_id))
+                   .distinct
+                   .count
 
-  interests = GuarantorGuaranteeInterest
-    .includes(tenant: [:reference, :guarantor_guarantee_policies], deal: :managed_by_user)
-    .order(:requested_at)
+  paid_policies = GuarantorGuaranteePolicy.with_succeeded_payment.order(:policy_number)
 
-  if interests.empty?
-    puts "\n#{agency_name}: 0 interests registered"
-    next
-  end
-
-  # Group by managing agent on the deal
-  by_agent = interests.group_by do |interest|
-    agent = interest.deal&.managed_by_user
-    agent ? "#{agent.full_name} (id: #{agent.id})" : 'No agent assigned'
-  end
-
-  agency_eligible = 0
-  agency_by_status = Hash.new(0)
-
-  puts "\n#{'-' * 90}"
-  puts "AGENCY: #{agency_name}"
-  puts "Total interests: #{interests.size}"
-  puts '-' * 90
-
-  by_agent.sort.each do |agent_name, agent_interests|
-    eligible_count = agent_interests.count { |i| eligible_to_purchase?(i.tenant) }
-    status_counts = agent_interests.group_by(&:status).transform_values(&:size)
-
-    agency_eligible += eligible_count
-    status_counts.each { |status, count| agency_by_status[status] += count }
-
-    puts "\n  Agent: #{agent_name}"
-    puts "    Total interests:     #{agent_interests.size}"
-    puts "    Eligible to buy:     #{eligible_count}"
-    puts "    By status:           #{status_counts.sort.to_h}"
-
-    # Optional detail rows
-    agent_interests.each do |interest|
-      tenant = interest.tenant
-      eligible = eligible_to_purchase?(tenant)
-      puts "      - interest ##{interest.id} | deal ##{interest.deal_id} | tenant ##{tenant&.id} " \
-           "| status: #{interest.status} | eligible: #{eligible ? 'YES' : 'NO'} " \
-           "| requested: #{interest.requested_at&.strftime('%Y-%m-%d %H:%M')}"
+  if paid_policies.any?
+    paid_policies.map do |policy|
+      [agent, registered, eligible, policy.policy_number, policy.policy_status]
     end
+  else
+    [[agent, registered, eligible, nil, nil]]
   end
-
-  puts "\n  AGENCY SUMMARY"
-  puts "    Total interests:     #{interests.size}"
-  puts "    Eligible to buy:     #{agency_eligible}"
-  puts "    By status:           #{agency_by_status.sort.to_h}"
-
-  grand_totals[:total_interests] += interests.size
-  grand_totals[:eligible] += agency_eligible
-  agency_by_status.each { |status, count| grand_totals[:by_status][status] += count }
 end
 
-puts "\n#{'=' * 90}"
-puts 'GRAND TOTAL (all agencies)'
-puts "  Total interests:   #{grand_totals[:total_interests]}"
-puts "  Eligible to buy:   #{grand_totals[:eligible]}"
-puts "  By status:         #{grand_totals[:by_status].sort.to_h}"
-puts '=' * 90
+rows = TenantConfig.run_for_all { rows_for_current_agent }.compact.flat_map { |entry| entry[:result] }
+
+CSV.open(OUTPUT_PATH, 'w') { |csv| csv << HEADERS; rows.each { |row| csv << row } }
+
+puts "Written: #{OUTPUT_PATH} (#{rows.size} rows)"
+
+
+
+docker cp $(docker ps -q):/tmp/guarantor_guarantee_agent_report_20260605T112006Z.csv .
+
+scp -i ~/.ssh/propoly_prod_elasticbeankstalk_giulio.pem \
+ec2-user@3.253.48.25:/home/ec2-user/guarantor_guarantee_agent_report_20260605T112006Z.csv .
